@@ -4,3 +4,10 @@ google-adk==0.1.0
 requests==2.31.0
 python-dotenv==1.0.0
 pydantic==2.5.3
+fastapi
+google-adk
+pydantic
+python-dotenv
+requests
+sift-stack-py
+uvicorn
