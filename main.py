@@ -1,10 +1,14 @@
 import os
 import logging
+import asyncio
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import PlainTextResponse
 from dotenv import load_dotenv
 import requests
-from google import genai
+from google.adk.agents import Agent
+from google.adk.runners import InMemoryRunner
+from google.adk.sessions import InMemorySessionService
+from google.adk.tools import google_search
 from google.genai import types
 
 load_dotenv()
@@ -21,33 +25,82 @@ VERIFY_TOKEN = os.getenv("VERIFY_TOKEN")
 
 WHATSAPP_API_URL = f"https://graph.facebook.com/v18.0/{PHONE_NUMBER_ID}/messages"
 
-client = genai.Client(api_key=GOOGLE_API_KEY)
+os.environ["GOOGLE_API_KEY"] = GOOGLE_API_KEY if GOOGLE_API_KEY else ""
+os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "FALSE"
+
+root_agent = Agent(
+    name="helpful_assistant",
+    model="gemini-2.0-flash-exp",
+    description="A helpful AI assistant integrated with WhatsApp that can answer questions and search for current information.",
+    instruction="You are a helpful assistant integrated with WhatsApp. Use Google Search for current info or if unsure. Provide concise, helpful responses.",
+    tools=[google_search],
+)
+
+APP_NAME = "whatsapp_bot"
+
+runner = InMemoryRunner(
+    agent=root_agent,
+    app_name=APP_NAME
+)
+
+session_service = runner.session_service
+sessions = {}
 
 
-def run_agent(message: str) -> str:
+async def get_or_create_session(user_id: str) -> str:
     """
-    AI agent function that processes user messages using Google Gemini.
+    Get existing session or create a new one for the user.
+    
+    Args:
+        user_id: The WhatsApp user's phone number
+        
+    Returns:
+        Session ID
+    """
+    if user_id not in sessions:
+        session = await session_service.create_session(
+            app_name=APP_NAME,
+            user_id=user_id
+        )
+        sessions[user_id] = session.id
+        logger.info(f"Created new session {session.id} for user {user_id}")
+    
+    return sessions[user_id]
+
+
+async def run_agent(message: str, user_id: str) -> str:
+    """
+    AI agent function that processes user messages using Google ADK Agent.
     
     Args:
         message: The user's text message
+        user_id: The user's phone number
         
     Returns:
         The AI model's response text
     """
     try:
-        prompt = f"""You are a helpful AI assistant integrated with WhatsApp. 
-A user has sent you the following message. Please provide a helpful and concise response.
-
-User message: {message}
-
-Your response:"""
+        session_id = await get_or_create_session(user_id)
         
-        response = client.models.generate_content(
-            model='gemini-2.0-flash-exp',
-            contents=prompt
+        user_message = types.Content(
+            role='user',
+            parts=[types.Part(text=message)]
         )
         
-        return response.text
+        events = runner.run_async(
+            user_id=user_id,
+            session_id=session_id,
+            new_message=user_message
+        )
+        
+        async for event in events:
+            if event.is_final_response():
+                if event.content and event.content.parts and len(event.content.parts) > 0:
+                    response_text = event.content.parts[0].text or "No response generated."
+                    logger.info(f"Agent response: {response_text}")
+                    return response_text
+        
+        return "I received your message but couldn't generate a response."
         
     except Exception as e:
         logger.error(f"Error in AI agent: {str(e)}")
@@ -137,7 +190,7 @@ async def receive_message(request: Request):
                             if "bot" in message_body.lower():
                                 logger.info("Trigger word 'bot' detected, processing with AI agent")
                                 
-                                ai_response = run_agent(message_body)
+                                ai_response = await run_agent(message_body, from_number)
                                 
                                 send_whatsapp_message(from_number, ai_response)
                             else:
